@@ -1,0 +1,978 @@
+package com.example.viewmodel
+
+import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.camera2.CameraManager
+import android.location.Location
+import android.media.MediaPlayer
+import android.media.RingtoneManager
+import android.net.Uri
+import android.os.CountDownTimer
+import android.os.Looper
+import android.telephony.SmsManager
+import android.util.Log
+
+import org.maplibre.android.geometry.LatLng
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.ShadowShieldApplication
+import com.example.data.model.AlertHistory
+import com.example.data.model.EmergencyContact
+import com.example.service.FallDetectionService
+import com.google.android.gms.location.*
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private val db = (application as ShadowShieldApplication).database
+    private val historyDao = db.alertHistoryDao()
+    private val contactsDao = db.emergencyContactDao()
+
+    private val firestore = FirebaseFirestore.getInstance()
+    private val auth = FirebaseAuth.getInstance()
+
+    private val fusedLocationClient: FusedLocationProviderClient = LocationServices.getFusedLocationProviderClient(application)
+    private var locationCallback: LocationCallback? = null
+
+    private val _currentLocation = MutableStateFlow<Location?>(null)
+    val currentLocation: StateFlow<Location?> = _currentLocation
+
+    private val _currentSpeed = MutableStateFlow(0f)
+    val currentSpeed: StateFlow<Float> = _currentSpeed
+
+    val contacts: StateFlow<List<EmergencyContact>> = contactsDao.getAllContacts()
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    val history: StateFlow<List<AlertHistory>> = historyDao.getAllHistory()
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    private val _isSosActive = MutableStateFlow(false)
+    val isSosActive: StateFlow<Boolean> = _isSosActive
+    
+    private val _showCountdown = MutableStateFlow(false)
+    val showCountdown: StateFlow<Boolean> = _showCountdown
+    
+    private val _countdownTime = MutableStateFlow(15)
+    val countdownTime: StateFlow<Int> = _countdownTime
+
+    // Safe Walk Monitored Journey State
+    private val _isJourneyActive = MutableStateFlow(false)
+    val isJourneyActive: StateFlow<Boolean> = _isJourneyActive
+
+    private val _destination = MutableStateFlow("742 Evergreen Terrace")
+    val destination: StateFlow<String> = _destination
+
+    private val _routeEta = MutableStateFlow("12 min")
+    val routeEta: StateFlow<String> = _routeEta
+
+    private val _routeDistance = MutableStateFlow("(0.8 mi)")
+    val routeDistance: StateFlow<String> = _routeDistance
+
+    private val _routeStepText = MutableStateFlow("Turn right onto Elm Street")
+    val routeStepText: StateFlow<String> = _routeStepText
+
+    private val _routeStepSubtext = MutableStateFlow("In 200 ft")
+    val routeStepSubtext: StateFlow<String> = _routeStepSubtext
+
+    private val _safetyLevel = MutableStateFlow("High")
+    val safetyLevel: StateFlow<String> = _safetyLevel
+
+    private val _showMovementPrompt = MutableStateFlow(false)
+    val showMovementPrompt: StateFlow<Boolean> = _showMovementPrompt
+
+    private val _movementPromptSeconds = MutableStateFlow(15)
+    val movementPromptSeconds: StateFlow<Int> = _movementPromptSeconds
+
+    private val _showDeviationWarning = MutableStateFlow(false)
+    val showDeviationWarning: StateFlow<Boolean> = _showDeviationWarning
+
+    private val _deviationWarningSeconds = MutableStateFlow(15)
+    val deviationWarningSeconds: StateFlow<Int> = _deviationWarningSeconds
+
+
+    private val serviceReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                FallDetectionService.ACTION_COUNTDOWN_STARTED -> {
+                    _showCountdown.value = true
+                    _countdownTime.value = intent.getIntExtra("time_left", 15)
+                }
+                FallDetectionService.ACTION_COUNTDOWN_TICK -> {
+                    _showCountdown.value = true
+                    _countdownTime.value = intent.getIntExtra("time_left", 15)
+                }
+                FallDetectionService.ACTION_SOS_ACTIVATED -> {
+                    _showCountdown.value = false
+                    _isSosActive.value = true
+                }
+                FallDetectionService.ACTION_ALERT_CANCELLED -> {
+                    _showCountdown.value = false
+                    _isSosActive.value = false
+                    turnOffFlashlight()
+                }
+            }
+        }
+    }
+
+    init {
+        val filter = IntentFilter().apply {
+            addAction(FallDetectionService.ACTION_COUNTDOWN_STARTED)
+            addAction(FallDetectionService.ACTION_COUNTDOWN_TICK)
+            addAction(FallDetectionService.ACTION_SOS_ACTIVATED)
+            addAction(FallDetectionService.ACTION_ALERT_CANCELLED)
+        }
+        androidx.core.content.ContextCompat.registerReceiver(
+            application,
+            serviceReceiver,
+            filter,
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        
+        viewModelScope.launch {
+            auth.addAuthStateListener { firebaseAuth ->
+                val user = firebaseAuth.currentUser
+                if (user != null) {
+                    syncContactsFromFirebase(user.uid)
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            contacts.collect { contactList ->
+                val user = auth.currentUser
+                if (user != null && contactList.isNotEmpty()) {
+                    syncContactsToFirebase(user.uid, contactList)
+                }
+            }
+        }
+    }
+    
+    private fun syncContactsFromFirebase(uid: String) {
+        firestore.collection("users").document(uid).get()
+            .addOnSuccessListener { doc ->
+                viewModelScope.launch {
+                    try {
+                        val localContacts = contactsDao.getAllContacts().first()
+                        if (localContacts.isEmpty() && doc.exists() && doc.contains("emergencyContacts")) {
+                            val remoteContactsList = doc.get("emergencyContacts") as? List<Map<String, Any>>
+                            remoteContactsList?.forEach { map ->
+                                val name = map["name"] as? String ?: return@forEach
+                                val phone = map["phoneNumber"] as? String ?: return@forEach
+                                val rel = map["relationship"] as? String ?: return@forEach
+                                val email = map["email"] as? String
+                                contactsDao.insertContact(EmergencyContact(name = name, phoneNumber = phone, relationship = rel, email = email))
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.e("MainViewModel", "Error syncing contacts from Firebase", e)
+                    }
+                }
+            }
+    }
+    
+    private fun syncContactsToFirebase(uid: String, contactList: List<EmergencyContact>) {
+        val mappedContacts = contactList.map { 
+            mapOf(
+                "name" to it.name,
+                "phoneNumber" to it.phoneNumber,
+                "relationship" to it.relationship,
+                "email" to (it.email ?: "")
+            )
+        }
+        firestore.collection("users").document(uid)
+            .set(mapOf("emergencyContacts" to mappedContacts), com.google.firebase.firestore.SetOptions.merge())
+            .addOnFailureListener { e -> Log.e("MainViewModel", "Failed to sync to Firebase", e) }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        try {
+            getApplication<Application>().unregisterReceiver(serviceReceiver)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+    
+    fun startFallDetectionService() {
+        try {
+            val intent = Intent(getApplication(), FallDetectionService::class.java)
+            androidx.core.content.ContextCompat.startForegroundService(getApplication(), intent)
+        } catch (e: Exception) {
+            android.util.Log.e("MainViewModel", "Failed to start fall detection service", e)
+        }
+    }
+
+    fun stopFallDetectionService() {
+        val intent = Intent(getApplication(), FallDetectionService::class.java).apply {
+            action = FallDetectionService.ACTION_STOP_SERVICE
+        }
+        getApplication<Application>().startService(intent)
+    }
+
+    fun triggerFallDetected() {
+        val intent = Intent(getApplication(), FallDetectionService::class.java).apply {
+            action = FallDetectionService.ACTION_TRIGGER_SOS
+        }
+        getApplication<Application>().startService(intent)
+    }
+
+    fun triggerCrashDetected() {
+        val intent = Intent(getApplication(), FallDetectionService::class.java).apply {
+            action = FallDetectionService.ACTION_TRIGGER_CRASH
+        }
+        getApplication<Application>().startService(intent)
+    }
+
+    fun triggerManualSOS() {
+        val intent = Intent(getApplication(), FallDetectionService::class.java).apply {
+            action = FallDetectionService.ACTION_TRIGGER_SOS
+        }
+        getApplication<Application>().startService(intent)
+    }
+
+    fun cancelCountdown() {
+        val intent = Intent(getApplication(), FallDetectionService::class.java).apply {
+            action = FallDetectionService.ACTION_CANCEL_ALERT
+        }
+        getApplication<Application>().startService(intent)
+    }
+
+    fun cancelSOS() {
+        val intent = Intent(getApplication(), FallDetectionService::class.java).apply {
+            action = FallDetectionService.ACTION_CANCEL_ALERT
+        }
+        getApplication<Application>().startService(intent)
+        
+        viewModelScope.launch {
+            val alert = AlertHistory(
+                timestamp = System.currentTimeMillis(),
+                type = "SOS Cancelled",
+                description = "User manually cancelled SOS."
+            )
+            historyDao.insertHistory(alert)
+        }
+    }
+
+    fun toggleSiren() {
+        // Toggles local warning tone if desired or can be left empty
+    }
+
+    private var isFlashlightOn = false
+
+    private fun turnOnFlashlight() {
+        try {
+            val cameraManager = getApplication<Application>().getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraId = cameraManager.cameraIdList[0]
+            cameraManager.setTorchMode(cameraId, true)
+            isFlashlightOn = true
+        } catch (e: Exception) {
+            Log.e("MainViewModel", "Error turning on flashlight", e)
+        }
+    }
+
+    private fun turnOffFlashlight() {
+        try {
+            val cameraManager = getApplication<Application>().getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraId = cameraManager.cameraIdList[0]
+            cameraManager.setTorchMode(cameraId, false)
+            isFlashlightOn = false
+        } catch (e: Exception) {
+            Log.e("MainViewModel", "Error turning off flashlight", e)
+        }
+    }
+
+    fun toggleFlashlight() {
+        if (isFlashlightOn) {
+            turnOffFlashlight()
+        } else {
+            turnOnFlashlight()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun sendSmsToContacts(reason: String) {
+        viewModelScope.launch {
+            try {
+                if (androidx.core.app.ActivityCompat.checkSelfPermission(
+                        getApplication(), android.Manifest.permission.ACCESS_FINE_LOCATION
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                ) {
+                    fusedLocationClient.getCurrentLocation(
+                        com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY, null
+                    ).addOnSuccessListener { location ->
+                        if (location != null) {
+                            _currentLocation.value = location
+                            updateLiveLocationInFirestore(location)
+                        }
+                        sendSmsWithLocation(reason)
+                    }.addOnFailureListener {
+                        sendSmsWithLocation(reason)
+                    }
+                } else {
+                    sendSmsWithLocation(reason)
+                }
+            } catch (e: Exception) {
+                Log.e("MainViewModel", "Failed to fetch location", e)
+                sendSmsWithLocation(reason)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun sendSmsWithLocation(reason: String) {
+        val currentLoc = _currentLocation.value
+        val mapsLink = if (currentLoc != null) {
+            "https://google.com/maps?q=${currentLoc.latitude},${currentLoc.longitude}"
+        } else {
+            "Location unavailable"
+        }
+        
+        val message = if (reason == "Fall Detected") {
+            "SHADOWSHIELD ALERT: A fall/impact was detected and the user is unresponsive. Track live location: $mapsLink"
+        } else {
+            "SHADOWSHIELD ALERT: I need help. Track my continuous live location here: $mapsLink"
+        }
+
+        viewModelScope.launch {
+            val contactList = contactsDao.getAllContacts().first()
+            if (contactList.isEmpty()) {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    android.widget.Toast.makeText(getApplication(), "No emergency contacts saved! Add contacts to send SMS.", android.widget.Toast.LENGTH_LONG).show()
+                }
+            } else {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    android.widget.Toast.makeText(getApplication(), "Sending SOS SMS to ${contactList.size} contacts...", android.widget.Toast.LENGTH_SHORT).show()
+                }
+                for (contact in contactList) {
+                    try {
+                        val smsManager = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) getApplication<Application>().getSystemService(android.telephony.SmsManager::class.java) else android.telephony.SmsManager.getDefault()
+                        smsManager.sendTextMessage(contact.phoneNumber, null, message, null, null)
+                    } catch (e: Exception) {
+                        Log.e("MainViewModel", "Error sending SMS to ${contact.phoneNumber}", e)
+                    }
+                }
+            }
+        }
+    }
+    
+    fun shareLocationWithContacts(reason: String = "") {
+        startLocationUpdates()
+        sendSmsToContacts(reason)
+    }
+
+    private fun callPriorityContact() {
+        viewModelScope.launch {
+            val contactList = contactsDao.getAllContacts().first()
+            if (contactList.isNotEmpty()) {
+                val intent = Intent(Intent.ACTION_CALL)
+                intent.data = Uri.parse("tel:${contactList[0].phoneNumber}")
+                intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                try {
+                    getApplication<Application>().startActivity(intent)
+                } catch (e: SecurityException) {
+                    Log.e("MainViewModel", "Call permission denied", e)
+                } catch (e: Exception) {
+                    Log.e("MainViewModel", "Error making call", e)
+                }
+            }
+        }
+    }
+
+    private suspend fun uploadAlertToFirebase(alert: AlertHistory) {
+        if (auth.currentUser != null) {
+            try {
+                firestore.collection("users").document(auth.currentUser!!.uid)
+                    .collection("alerts").add(alert).await()
+            } catch (e: Exception) {
+                Log.e("MainViewModel", "Error uploading alert", e)
+            }
+        }
+    }
+
+    private fun updateLiveLocationInFirestore(location: Location) {
+        val userId = auth.currentUser?.uid ?: return
+        val liveLocationData = mapOf(
+            "latitude" to location.latitude,
+            "longitude" to location.longitude,
+            "timestamp" to System.currentTimeMillis()
+        )
+        try {
+            firestore.collection("users").document(userId)
+                .collection("live_location").document("current")
+                .set(liveLocationData)
+        } catch (e: Exception) {
+            Log.e("MainViewModel", "Error updating live location in Firestore", e)
+        }
+    }
+
+    fun startLocationUpdates() {
+        val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 10000)
+            .setMinUpdateIntervalMillis(5000)
+            .build()
+
+        locationCallback = object : LocationCallback() {
+            override fun onLocationResult(locationResult: LocationResult) {
+                locationResult.lastLocation?.let { location ->
+                    _currentLocation.value = location
+                    val speed = if (location.hasSpeed()) location.speed * 3.6f else 0f
+                    _currentSpeed.value = speed
+                }
+            }
+        }
+
+        try {
+            fusedLocationClient.requestLocationUpdates(
+                locationRequest,
+                locationCallback!!,
+                Looper.getMainLooper()
+            )
+        } catch (e: SecurityException) {
+            Log.e("MainViewModel", "Location permission denied", e)
+        }
+    }
+
+    fun stopLocationUpdates() {
+        locationCallback?.let {
+            fusedLocationClient.removeLocationUpdates(it)
+        }
+    }
+
+    // Contact Management
+    fun addContact(name: String, phone: String, relation: String, email: String? = null) {
+        viewModelScope.launch {
+            contactsDao.insertContact(EmergencyContact(name = name, phoneNumber = phone, relationship = relation, email = email))
+        }
+    }
+
+    fun updateContact(contact: EmergencyContact) {
+        viewModelScope.launch {
+            contactsDao.updateContact(contact)
+        }
+    }
+
+    fun deleteContact(contact: EmergencyContact) {
+        viewModelScope.launch {
+            contactsDao.deleteContact(contact)
+        }
+    }
+
+        // --- PRODUCTION SAFE WALK NAVIGATION & MONITORING ---
+    private var journeyTimerJob: kotlinx.coroutines.Job? = null
+    private var locationShareJob: kotlinx.coroutines.Job? = null
+    private var lastLocationForMovement: Location? = null
+    private var lastMovementTime: Long = 0L
+    private var deviationWarningCount = 0
+    
+    private val _routePoints = MutableStateFlow<List<LatLng>>(emptyList())
+    val routePoints: StateFlow<List<LatLng>> = _routePoints
+
+    private val _routeSteps = MutableStateFlow<List<com.example.network.OsrmStep>>(emptyList())
+    val routeSteps: StateFlow<List<com.example.network.OsrmStep>> = _routeSteps
+
+    private val _destinationLatLng = MutableStateFlow<LatLng?>(null)
+    val destinationLatLng: StateFlow<LatLng?> = _destinationLatLng
+    
+    private val _placesSearchResults = MutableStateFlow<List<com.example.network.NominatimResult>>(emptyList())
+    val placesSearchResults: StateFlow<List<com.example.network.NominatimResult>> = _placesSearchResults
+    
+    private val _nearbyEmergencyPlaces = MutableStateFlow<List<com.example.network.NominatimResult>>(emptyList())
+    val nearbyEmergencyPlaces: StateFlow<List<com.example.network.NominatimResult>> = _nearbyEmergencyPlaces
+    
+
+    private val _isFallDetectedDuringJourney = MutableStateFlow(false)
+
+    fun searchPlaces(query: String) {
+        if (query.length < 3) {
+            _placesSearchResults.value = emptyList()
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val results = com.example.network.OsmRetrofitClient.nominatimService.searchNominatim(query)
+                _placesSearchResults.value = results
+            } catch (e: Exception) {
+                Log.e("SafeWalk", "Place search failed", e)
+            }
+        }
+    }
+
+    fun selectDestinationPlace(primaryText: String, lat: String, lon: String) {
+        _destinationLatLng.value = LatLng(lat.toDouble(), lon.toDouble())
+        _destination.value = primaryText
+        _placesSearchResults.value = emptyList()
+        
+        val currentLoc = _currentLocation.value
+        if (currentLoc != null) {
+            fetchDirections(LatLng(currentLoc.latitude, currentLoc.longitude), _destinationLatLng.value!!)
+            fetchNearbyEmergency(_destinationLatLng.value!!)
+        }
+    }
+
+    private fun fetchDirections(origin: LatLng, destination: LatLng) {
+        viewModelScope.launch {
+            try {
+                val url = "https://router.project-osrm.org/route/v1/foot/${origin.longitude},${origin.latitude};${destination.longitude},${destination.latitude}?overview=full&geometries=polyline&steps=true"
+                val response = com.example.network.OsmRetrofitClient.osrmService.getRouteOsrm(url)
+                if (response.routes.isNotEmpty()) {
+                    val route = response.routes[0]
+                    _routePoints.value = decodePolyline(route.geometry)
+                    
+                    val miles = route.distance * 0.000621371
+                    val minutes = (route.duration / 60.0).toInt().coerceAtLeast(1)
+                    _routeDistance.value = String.format("%.1f mi", miles)
+                    _routeEta.value = "$minutes min"
+                    
+                    if (route.legs.isNotEmpty()) {
+                        val steps = route.legs[0].steps
+                        _routeSteps.value = steps
+                        if (steps.isNotEmpty()) {
+                            val firstStep = steps[0]
+                            _routeStepText.value = "${firstStep.maneuver.type} ${firstStep.maneuver.modifier ?: ""} on ${firstStep.name.ifEmpty { "path" }}"
+                            _routeStepSubtext.value = String.format("%.1f mi", firstStep.distance * 0.000621371)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("SafeWalk", "OSRM fetch failed", e)
+            }
+        }
+    }
+
+    private fun fetchNearbyEmergency(location: LatLng) {
+        viewModelScope.launch {
+            try {
+                val q = "[out:json];node(around:3000,${location.latitude},${location.longitude})[amenity~\"hospital|police|pharmacy|fuel\"];out 10;"
+                val res = com.example.network.OsmRetrofitClient.overpassService.overpassSearch(q)
+                val mapped = res.elements.map { 
+                    com.example.network.NominatimResult(
+                        lat = it.lat.toString(),
+                        lon = it.lon.toString(),
+                        displayName = it.tags?.get("name") ?: it.tags?.get("amenity") ?: "Emergency",
+                        type = it.tags?.get("amenity") ?: ""
+                    )
+                }
+                _nearbyEmergencyPlaces.value = mapped
+            } catch (e: Exception) {
+                Log.e("SafeWalk", "Overpass fetch failed", e)
+            }
+        }
+    }
+
+    private fun decodePolyline(encoded: String): List<LatLng> {
+        val poly = ArrayList<LatLng>()
+        var index = 0
+        val len = encoded.length
+        var lat = 0
+        var lng = 0
+        while (index < len) {
+            var b: Int
+            var shift = 0
+            var result = 0
+            do {
+                b = encoded[index++].code - 63
+                result = result or (b and 0x1f shl shift)
+                shift += 5
+            } while (b >= 0x20)
+            val dlat = if (result and 1 != 0) (result shr 1).inv() else result shr 1
+            lat += dlat
+            shift = 0
+            result = 0
+            do {
+                b = encoded[index++].code - 63
+                result = result or (b and 0x1f shl shift)
+                shift += 5
+            } while (b >= 0x20)
+            val dlng = if (result and 1 != 0) (result shr 1).inv() else result shr 1
+            lng += dlng
+            poly.add(LatLng(lat / 1E5, lng / 1E5))
+        }
+        return poly
+    }
+
+    private fun isLocationOnPath(location: android.location.Location, polyline: List<LatLng>, toleranceMeters: Double): Boolean {
+        for (i in 0 until polyline.size - 1) {
+            val p1 = polyline[i]
+            val p2 = polyline[i + 1]
+            val dist = distanceToSegment(location.latitude, location.longitude, p1.latitude, p1.longitude, p2.latitude, p2.longitude)
+            if (dist <= toleranceMeters) return true
+        }
+        return false
+    }
+
+    private fun distanceToSegment(px: Double, py: Double, ax: Double, ay: Double, bx: Double, by: Double): Double {
+        val dx = bx - ax
+        val dy = by - ay
+        val lengthSq = dx * dx + dy * dy
+        if (lengthSq == 0.0) return distanceBetween(px, py, ax, ay)
+        var t = ((px - ax) * dx + (py - ay) * dy) / lengthSq
+        t = maxOf(0.0, minOf(1.0, t))
+        val projX = ax + t * dx
+        val projY = ay + t * dy
+        return distanceBetween(px, py, projX, projY)
+    }
+
+    private fun distanceBetween(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val results = FloatArray(1)
+        android.location.Location.distanceBetween(lat1, lon1, lat2, lon2, results)
+        return results[0].toDouble()
+    }
+
+    fun startJourney(dest: String) {
+        val finalDest = dest.trim().ifEmpty { "Selected Destination" }
+        _destination.value = finalDest
+        _isJourneyActive.value = true
+        _safetyLevel.value = "High"
+        _showMovementPrompt.value = false
+        _showDeviationWarning.value = false
+        deviationWarningCount = 0
+        _isFallDetectedDuringJourney.value = false
+        
+        lastMovementTime = System.currentTimeMillis()
+        lastLocationForMovement = _currentLocation.value
+
+        viewModelScope.launch {
+            val alert = AlertHistory(
+                timestamp = System.currentTimeMillis(),
+                type = "Safe Walk Started",
+                description = "Started monitored Safe Walk journey to $finalDest."
+            )
+            historyDao.insertHistory(alert)
+            
+            // Create Firebase Document for real-time tracking
+            val currentLoc = _currentLocation.value
+            val firestore = FirebaseFirestore.getInstance()
+            val auth = FirebaseAuth.getInstance()
+            auth.currentUser?.uid?.let { uid ->
+                val trackData = hashMapOf(
+                    "destination" to finalDest,
+                    "startTime" to System.currentTimeMillis(),
+                    "active" to true,
+                    "lastLat" to (currentLoc?.latitude ?: 0.0),
+                    "lastLng" to (currentLoc?.longitude ?: 0.0),
+                    "status" to "SAFE"
+                )
+                try {
+                    firestore.collection("users").document(uid)
+                        .collection("safe_walks").document("current")
+                        .set(trackData).await()
+                } catch (e: Exception) {
+                    Log.e("SafeWalk", "Firestore update failed", e)
+                }
+            }
+        }
+
+        startJourneyLoop()
+    }
+
+    private fun startJourneyLoop() {
+        journeyTimerJob?.cancel()
+        journeyTimerJob = viewModelScope.launch {
+            while (_isJourneyActive.value) {
+                kotlinx.coroutines.delay(5000L) // check every 5 seconds
+                
+                val currentLoc = _currentLocation.value
+                
+                // 1. Check for Fall Detection integration
+                if (_isSosActive.value && !_isFallDetectedDuringJourney.value) {
+                    _isFallDetectedDuringJourney.value = true
+                    _safetyLevel.value = "CRITICAL - FALL DETECTED"
+                    updateFirebaseStatus("EMERGENCY - FALL DETECTED")
+                }
+                
+                if (currentLoc != null) {
+                    // 2. Speed Indicator
+                    val speedMph = (currentLoc.speed * 2.23694f).coerceAtLeast(0f)
+                    
+
+                    // 3. Movement / Inactivity Detection
+                    val lastLoc = lastLocationForMovement
+                    if (lastLoc == null) {
+                        lastLocationForMovement = currentLoc
+                        lastMovementTime = System.currentTimeMillis()
+                    } else {
+                        val distance = FloatArray(1)
+                        Location.distanceBetween(
+                            lastLoc.latitude, lastLoc.longitude,
+                            currentLoc.latitude, currentLoc.longitude,
+                            distance
+                        )
+                        if (distance[0] > 10.0) { // user moved > 10 meters
+                            lastLocationForMovement = currentLoc
+                            lastMovementTime = System.currentTimeMillis()
+                        }
+                    }
+                    
+                    val inactiveDuration = System.currentTimeMillis() - lastMovementTime
+                    // If speed is basically zero (< 0.5 m/s) and inactive for 180 seconds (3 mins)
+                    if (speedMph < 1.0f && inactiveDuration >= 180000L && !_showMovementPrompt.value && !_isFallDetectedDuringJourney.value) {
+                        _showMovementPrompt.value = true
+                        _movementPromptSeconds.value = 30
+                        _safetyLevel.value = "Warning - Unexpected Stop"
+                    }
+                    
+                    // 4. Route Deviation Detection
+                    if (_routePoints.value.isNotEmpty()) {
+                        val isLocationOnPath = isLocationOnPath(currentLoc, _routePoints.value, 100.0)
+                        if (!isLocationOnPath) {
+                            deviationWarningCount++
+                            if (deviationWarningCount >= 3 && !_showDeviationWarning.value && !_isFallDetectedDuringJourney.value) { // Off route for 15+ seconds
+                                _showDeviationWarning.value = true
+                                _deviationWarningSeconds.value = 30
+                                _safetyLevel.value = "Warning - Route Deviation"
+                            }
+                        } else {
+                            deviationWarningCount = 0
+                            if (!_showDeviationWarning.value && !_showMovementPrompt.value && !_isFallDetectedDuringJourney.value) {
+                                _safetyLevel.value = "High"
+                            }
+                        }
+                    }
+                    
+                    // 5. Check if destination reached
+                    val destLatLng = _destinationLatLng.value
+                    if (destLatLng != null) {
+                        val distToDest = FloatArray(1)
+                        Location.distanceBetween(
+                            currentLoc.latitude, currentLoc.longitude,
+                            destLatLng.latitude, destLatLng.longitude,
+                            distToDest
+                        )
+                        if (distToDest[0] < 50.0) { // Reached within 50 meters
+                            reachedDestination()
+                            break
+                        }
+                    }
+                    
+                    // 6. Update Firebase location continuously
+                    updateFirebaseLocation(currentLoc)
+                }
+
+                // Handle Prompts Countdown
+                if (_showMovementPrompt.value) {
+                    val currentSecs = _movementPromptSeconds.value
+                    if (currentSecs > 0) {
+                        _movementPromptSeconds.value = currentSecs - 1
+                    } else {
+                        _showMovementPrompt.value = false
+                        triggerManualSOS()
+                        updateFirebaseStatus("EMERGENCY - UNRESPONSIVE (INACTIVITY)")
+                    }
+                }
+
+                if (_showDeviationWarning.value) {
+                    val currentSecs = _deviationWarningSeconds.value
+                    if (currentSecs > 0) {
+                        _deviationWarningSeconds.value = currentSecs - 1
+                    } else {
+                        _showDeviationWarning.value = false
+                        sendDeviationUrgentSms()
+                        updateFirebaseStatus("EMERGENCY - UNRESPONSIVE (DEVIATION)")
+                    }
+                }
+            }
+        }
+    }
+    
+    private suspend fun updateFirebaseLocation(location: Location) {
+        val auth = FirebaseAuth.getInstance()
+        auth.currentUser?.uid?.let { uid ->
+            try {
+                FirebaseFirestore.getInstance().collection("users").document(uid)
+                    .collection("safe_walks").document("current")
+                    .update(
+                        "lastLat", location.latitude,
+                        "lastLng", location.longitude,
+                        "lastUpdated", System.currentTimeMillis()
+                    ).await()
+            } catch (e: Exception) {
+                // Handle or ignore if document doesn't exist
+            }
+        }
+    }
+    
+    private suspend fun updateFirebaseStatus(status: String) {
+        val auth = FirebaseAuth.getInstance()
+        auth.currentUser?.uid?.let { uid ->
+            try {
+                FirebaseFirestore.getInstance().collection("users").document(uid)
+                    .collection("safe_walks").document("current")
+                    .update("status", status).await()
+            } catch (e: Exception) {}
+        }
+    }
+    
+    private fun clearFirebaseSafeWalk() {
+        viewModelScope.launch {
+            val auth = FirebaseAuth.getInstance()
+            auth.currentUser?.uid?.let { uid ->
+                try {
+                    FirebaseFirestore.getInstance().collection("users").document(uid)
+                        .collection("safe_walks").document("current")
+                        .update("active", false, "status", "COMPLETED").await()
+                } catch (e: Exception) {}
+            }
+        }
+    }
+
+    private fun reachedDestination() {
+        _isJourneyActive.value = false
+        journeyTimerJob?.cancel()
+        _safetyLevel.value = "Destination Reached"
+        _routeDistance.value = "Reached"
+        _routeEta.value = "Done"
+        _routeStepText.value = "You have arrived safely."
+        _routeStepSubtext.value = ""
+        clearFirebaseSafeWalk()
+
+        val message = "SHADOWSHIELD ALERT: I have safely reached my destination (${_destination.value})! Safe Walk monitoring has ended successfully."
+        
+        viewModelScope.launch {
+            val contactList = contactsDao.getAllContacts().first()
+            for (contact in contactList) {
+                try {
+                    val smsManager = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                        getApplication<Application>().getSystemService(android.telephony.SmsManager::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        android.telephony.SmsManager.getDefault()
+                    }
+                    smsManager?.sendTextMessage(contact.phoneNumber, null, message, null, null)
+                } catch (e: Exception) {
+                    Log.e("SafeWalk", "Failed to send safety SMS", e)
+                }
+            }
+            val alert = AlertHistory(
+                timestamp = System.currentTimeMillis(),
+                type = "Safe Walk Completed",
+                description = "Successfully completed Safe Walk journey to ${_destination.value}."
+            )
+            historyDao.insertHistory(alert)
+        }
+        
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            android.widget.Toast.makeText(getApplication(), "Destination reached! 'Reached Safely' message sent to contacts.", android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun simulateDeviation() {
+        if (_isJourneyActive.value) {
+            _showDeviationWarning.value = true
+            _deviationWarningSeconds.value = 15
+        } else {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                android.widget.Toast.makeText(getApplication(), "Start a journey first.", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun simulateUnexpectedStop() {
+        if (_isJourneyActive.value) {
+            _showMovementPrompt.value = true
+            _movementPromptSeconds.value = 15
+        } else {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                android.widget.Toast.makeText(getApplication(), "Start a journey first.", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun respondToMovementPrompt(isSafe: Boolean) {
+        _showMovementPrompt.value = false
+        if (isSafe) {
+            lastMovementTime = System.currentTimeMillis()
+            _safetyLevel.value = "High"
+            viewModelScope.launch {
+                val alert = AlertHistory(
+                    timestamp = System.currentTimeMillis(),
+                    type = "Safety Verified",
+                    description = "User confirmed safety after inactivity prompt."
+                )
+                historyDao.insertHistory(alert)
+                updateFirebaseStatus("SAFE (Verified Inactivity)")
+            }
+        } else {
+            triggerManualSOS()
+            viewModelScope.launch { updateFirebaseStatus("EMERGENCY - REQUESTED HELP (INACTIVITY)") }
+        }
+    }
+
+    fun respondToDeviationPrompt(isSafe: Boolean) {
+        _showDeviationWarning.value = false
+        if (isSafe) {
+            _safetyLevel.value = "High"
+            deviationWarningCount = 0
+            viewModelScope.launch {
+                val alert = AlertHistory(
+                    timestamp = System.currentTimeMillis(),
+                    type = "Safety Verified",
+                    description = "User confirmed safety after route deviation prompt."
+                )
+                historyDao.insertHistory(alert)
+                updateFirebaseStatus("SAFE (Verified Deviation)")
+            }
+        } else {
+            sendDeviationUrgentSms()
+            viewModelScope.launch { updateFirebaseStatus("EMERGENCY - REQUESTED HELP (DEVIATION)") }
+        }
+    }
+
+    private fun sendDeviationUrgentSms() {
+        _safetyLevel.value = "CRITICAL"
+        val currentLoc = _currentLocation.value
+        val mapsLink = if (currentLoc != null) "https://google.com/maps?q=${currentLoc.latitude},${currentLoc.longitude}" else "Location Unavailable"
+        val message = "SHADOWSHIELD ALERT: Significant route deviation detected during Safe Walk to ${_destination.value}. User is unresponsive! Latest location: $mapsLink"
+        
+        viewModelScope.launch {
+            val contactList = contactsDao.getAllContacts().first()
+            for (contact in contactList) {
+                try {
+                    val smsManager = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                        getApplication<Application>().getSystemService(android.telephony.SmsManager::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        android.telephony.SmsManager.getDefault()
+                    }
+                    smsManager?.sendTextMessage(contact.phoneNumber, null, message, null, null)
+                } catch (e: Exception) {
+                    Log.e("SafeWalk", "Failed to send urgent SMS", e)
+                }
+            }
+            val alert = AlertHistory(
+                timestamp = System.currentTimeMillis(),
+                type = "Deviation Emergency Alert",
+                description = "Sent urgent SMS to contacts due to unverified route deviation."
+            )
+            historyDao.insertHistory(alert)
+        }
+    }
+
+    fun endJourneyManual() {
+        _isJourneyActive.value = false
+        journeyTimerJob?.cancel()
+        _safetyLevel.value = "Unknown (Ended manually)"
+        _routeDistance.value = "-- mi"
+        _routeEta.value = "-- min"
+        _routeStepText.value = "Journey ended"
+        _routeStepSubtext.value = ""
+        _routePoints.value = emptyList()
+        _destinationLatLng.value = null
+        clearFirebaseSafeWalk()
+
+        viewModelScope.launch {
+            val alert = AlertHistory(
+                timestamp = System.currentTimeMillis(),
+                type = "Safe Walk Cancelled",
+                description = "User ended the monitored journey to ${_destination.value} manually."
+            )
+            historyDao.insertHistory(alert)
+        }
+    }
+}
+
+
